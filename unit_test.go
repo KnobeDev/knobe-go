@@ -199,45 +199,141 @@ func TestBodyNormalization(t *testing.T) {
 }
 
 func TestFindBlocksMatchesPythonFindall(t *testing.T) {
-	b := func(s string) []string { return findBlocks(s) }
+	const begin, end = "-----BEGIN KNOBE B64-----", "-----END KNOBE B64-----"
 	cases := []struct {
-		in   string
-		want []string
+		name, in, eol string
+		want          []string
 	}{
-		{"-----BEGIN KNOBE B64-----\nAA\n-----END KNOBE B64-----", []string{"AA"}},
-		{"x-----BEGIN KNOBE B64-----\nAA\n-----END KNOBE B64-----", nil},
-		{"\n-----BEGIN KNOBE B64-----\nA\n-----END KNOBE B64-----\n-----BEGIN KNOBE B64-----\nB\n-----END KNOBE B64-----", []string{"A", "B"}},
-		{"\n-----BEGIN KNOBE B64-----\n\n-----END KNOBE B64-----", []string{""}},
-		{"\n-----BEGIN KNOBE B64-----\nA\n", nil},
+		{"marker at offset 0", begin + "\nAA\n" + end, "\n", []string{"AA"}},
+		{"marker not at line start", "x" + begin + "\nAA\n" + end, "\n", nil},
+		{"two blocks", "\n" + begin + "\nA\n" + end + "\n" + begin + "\nB\n" + end, "\n", []string{"A", "B"}},
+		{"empty block", "\n" + begin + "\n\n" + end, "\n", []string{""}},
+		{"no END", "\n" + begin + "\nA\n", "\n", nil},
+		{"CRLF form keeps the CR before END", "x\r\n" + begin + "\r\nAA\r\n" + end + "\r\n", "\r\n", []string{"AA\r"}},
+		{"CRLF form at offset 0", begin + "\r\nAA\n" + end, "\r\n", []string{"AA"}},
+		{"CRLF form skips an LF marker line", "\n" + begin + "\nA\n" + end, "\r\n", nil},
+		{"LF form skips a CRLF marker line", "\n" + begin + "\r\nA\n" + end, "\n", nil},
+		{"CR alone is no line ending", "x\r" + begin + "\rAA\r" + end, "\r\n", nil},
 	}
 	for _, c := range cases {
-		if got := b(c.in); !reflect.DeepEqual(got, c.want) {
-			t.Errorf("findBlocks(%q) = %q, want %q", c.in, got, c.want)
+		if got := findBlocks(c.in, c.eol); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: findBlocks(%q, %q) = %q, want %q", c.name, c.in, c.eol, got, c.want)
 		}
 	}
 }
 
-func TestFrontmatterHelpers(t *testing.T) {
-	for in, want := range map[string]string{
-		`spec_version: "1.0"`: "1.0", "  spec_version :'1.0'  ": "1.0", "spec_version:   ": "",
-	} {
-		if got, ok := specVersionLine(in); !ok || got != want {
-			t.Errorf("specVersionLine(%q) = %q, %v", in, got, ok)
+// ERRATA E15: BEGIN marker lines are read with a bare LF when the file has
+// one such line anywhere, and with CRLF only otherwise.
+func TestBeginMarkerEOL(t *testing.T) {
+	const begin = "-----BEGIN KNOBE B64-----"
+	cases := []struct{ name, in, want string }{
+		{"LF marker at offset 0", begin + "\nAA", "\n"},
+		{"LF marker after a line", "x\n" + begin + "\nAA", "\n"},
+		{"CRLF whole file", "x\r\n" + begin + "\r\nAA", "\r\n"},
+		{"CRLF marker at offset 0", begin + "\r\nAA", "\r\n"},
+		{"CRLF block then LF block", "x\r\n" + begin + "\r\nA\n" + begin + "\nB", "\n"},
+		{"LF marker mid-line does not count", "x" + begin + "\n\r\n" + begin + "\r\nA", "\r\n"},
+		{"CR-only file", "x\r" + begin + "\rAA", "\r\n"},
+		{"no marker", "plain text\n", "\r\n"},
+		{"empty", "", "\r\n"},
+	}
+	for _, c := range cases {
+		if got := beginMarkerEOL(c.in); got != c.want {
+			t.Errorf("%s: beginMarkerEOL(%q) = %q, want %q", c.name, c.in, got, c.want)
 		}
 	}
-	for _, in := range []string{"spec_version:", "spec_versionx: 1"} {
-		if _, ok := specVersionLine(in); ok {
-			t.Errorf("specVersionLine(%q) should not match", in)
+}
+
+// ERRATA E13: which frontmatter line declares spec_version, and its value.
+func TestSpecVersionLine(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+		ok             bool
+	}{
+		{"bare key", `spec_version: "1.0"`, "1.0", true},
+		{"double-quoted key", `"spec_version": "1.0"`, "1.0", true},
+		{"single-quoted key", `'spec_version': '1.0'`, "1.0", true},
+		{"spaces and tabs around key and value", " \tspec_version\t :\t'1.0' \t", "1.0", true},
+		{"unquoted value", "spec_version:1.0", "1.0", true},
+		{"mixed quotes all stripped", `spec_version: "'1.0'"`, "1.0", true},
+		{"blanks inside the quotes are kept", `spec_version: " 1.0 "`, " 1.0 ", true},
+		{"value containing a colon", "spec_version: a:b", "a:b", true},
+		{"mismatched key quotes", `"spec_version': 1.0`, "", false},
+		{"no value", "spec_version:", "", false},
+		{"blank value", "spec_version: \t ", "", false},
+		{"empty quotes", `spec_version: ""`, "", false},
+		{"only blanks inside quotes", "spec_version: \" \t\"", "", false},
+		{"longer key", "spec_versionx: 1", "", false},
+		{"no colon", "spec_version 1.0", "", false},
+		{"NBSP before the key is not whitespace", "\u00A0spec_version: 1.0", "", false},
+		{"NBSP before the colon is not whitespace", "spec_version\u00A0: 1.0", "", false},
+		{"vertical tab before the key", "\vspec_version: 1.0", "", false},
+		{"NBSP is part of the value", "spec_version:\u00A01.0", "\u00A01.0", true},
+		{"form feed alone is a value", "spec_version: \f", "\f", true},
+	}
+	for _, c := range cases {
+		if got, ok := specVersionLine(c.in); ok != c.ok || got != c.want {
+			t.Errorf("%s: specVersionLine(%q) = %q, %v; want %q, %v", c.name, c.in, got, ok, c.want, c.ok)
 		}
 	}
-	if got, ok := findBodyStart("---\na: '---x'\n---\nbody"); !ok || got != 18 {
-		t.Errorf("findBodyStart: %d %v", got, ok)
+}
+
+func TestParseFrontmatter(t *testing.T) {
+	const missingOpen = "missing opening '---' frontmatter delimiter"
+	const missingClose = "missing closing '---' frontmatter delimiter"
+	cases := []struct {
+		name, in string
+		want     frontmatter
+	}{
+		{"declared", "---\nspec_version: 1.0\n---\n", frontmatter{ok: true, spec: "1.0", hasSpec: true}},
+		{"quoted key", "---\n\"spec_version\": \"1.0\"\n---\n", frontmatter{ok: true, spec: "1.0", hasSpec: true}},
+		{"first non-empty value wins", "---\nspec_version:\nspec_version: ''\nspec_version: 2.0\nspec_version: 1.0\n---\n",
+			frontmatter{ok: true, spec: "2.0", hasSpec: true}},
+		{"blank value is undeclared", "---\nspec_version:   \n---\n", frontmatter{ok: true}},
+		{"no spec_version line", "---\ntitle: x\n---\n", frontmatter{ok: true}},
+		{"declaration after the closing line", "---\n---\nspec_version: 1.0\n", frontmatter{ok: true}},
+		{"leading BOM", "\uFEFF---\nspec_version: 1.0\n---\n", frontmatter{ok: true, spec: "1.0", hasSpec: true}},
+		{"only one BOM is skipped", "\uFEFF\uFEFF---\n---\n", frontmatter{reason: missingOpen}},
+		{"CRLF lines", "---\r\nspec_version: 1.0\r\n---\r\n", frontmatter{ok: true, spec: "1.0", hasSpec: true}},
+		{"several CRs on the delimiters", "---\r\r\nspec_version: 1.0\r\r\n---\r\r\n", frontmatter{ok: true, spec: "1.0", hasSpec: true}},
+		{"CR-only file is one line", "---\rspec_version: 1.0\r---\r", frontmatter{reason: missingOpen}},
+		{"no closing line", "---\nspec_version: 1.0\n", frontmatter{spec: "1.0", hasSpec: true, reason: missingClose}},
+		{"one line", "---", frontmatter{reason: missingClose}},
+		{"empty", "", frontmatter{reason: missingOpen}},
 	}
-	if _, ok := findBodyStart("\uFEFF---\n---\n"); ok {
-		t.Error("findBodyStart must not skip a BOM")
+	for _, c := range cases {
+		if got := parseFrontmatter(c.in); got != c.want {
+			t.Errorf("%s: parseFrontmatter(%q) = %+v, want %+v", c.name, c.in, got, c.want)
+		}
 	}
-	if _, ok := findBodyStart("---\nno close"); ok {
-		t.Error("findBodyStart needs a closing line")
+}
+
+// ERRATA E14: where the body starts, with a leading BOM and trailing CRs on
+// the delimiter lines tolerated.
+func TestFindBodyStart(t *testing.T) {
+	cases := []struct {
+		name, in string
+		want     int
+		ok       bool
+	}{
+		{"a '---' inside a value is not the delimiter", "---\na: '---x'\n---\nbody", 18, true},
+		{"leading BOM", "\uFEFF---\n---\nbody", 11, true},
+		{"only one BOM is skipped", "\uFEFF\uFEFF---\n---\n", 0, false},
+		{"CRLF delimiters", "---\r\na: b\r\n---\r\nbody", 16, true},
+		{"several trailing CRs", "---\r\r\r\n---\r\r\nbody", 13, true},
+		{"BOM and CRs", "\uFEFF---\r\n---\r\n", 13, true},
+		{"closing line ends the text", "---\n---", 7, true},
+		{"space after the delimiter", "--- \n---\n", 0, false},
+		{"text before the delimiter", "x\n---\n---\n", 0, false},
+		{"no closing line", "---\nno close", 0, false},
+		{"opening line only, no LF", "---", 0, false},
+		{"CR-only file", "---\ra: b\r---\rbody", 0, false},
+		{"empty", "", 0, false},
+	}
+	for _, c := range cases {
+		if got, ok := findBodyStart(c.in); ok != c.ok || got != c.want {
+			t.Errorf("%s: findBodyStart(%q) = %d, %v; want %d, %v", c.name, c.in, got, ok, c.want, c.ok)
+		}
 	}
 }
 

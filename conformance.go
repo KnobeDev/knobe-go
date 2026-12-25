@@ -29,11 +29,15 @@ var canonicalVocab = []struct {
 func checkConformance(p Value, missing []string, fm frontmatter, blockCount int) (Conformance, []string) {
 	var errs, warns []string
 
-	// 1. Frontmatter presence; a spec_version disagreeing with the sealed
-	//    payload is a warning, the sealed value is authoritative (ERRATA E5).
+	// 1. Frontmatter presence, and its spec_version declaration (spec §3.1,
+	//    ERRATA E13): undeclared is one error, with no E5 warning on top. A
+	//    declared value disagreeing with the sealed payload is a warning; the
+	//    sealed value is authoritative (ERRATA E5).
 	if !fm.ok {
 		errs = append(errs, "YAML frontmatter missing or malformed: "+fm.reason)
-	} else if ps, isStr := strField(p, "spec_version"); fm.hasSpec && isStr && fm.spec != ps {
+	} else if !fm.hasSpec {
+		errs = append(errs, "YAML frontmatter does not declare spec_version (spec §3.1)")
+	} else if ps, isStr := strField(p, "spec_version"); isStr && fm.spec != ps {
 		warns = append(warns, fmt.Sprintf("frontmatter spec_version %s does not match sealed payload spec_version %s",
 			reprStr(fm.spec), reprStr(ps)))
 	}
