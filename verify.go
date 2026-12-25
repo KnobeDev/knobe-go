@@ -153,7 +153,10 @@ func VerifyBytes(data []byte) Report {
 }
 
 func verifyText(raw string) Report {
-	blocks := findBlocks(raw)
+	// A BEGIN marker line ends in a bare LF. Only a file with no such line
+	// has its CRLF-ended BEGIN marker lines recognized instead (ERRATA E15).
+	beginEOL := beginMarkerEOL(raw)
+	blocks := findBlocks(raw, beginEOL)
 	n := len(blocks)
 	if n == 0 {
 		return unreadable("no payload block found", 0, nil)
@@ -197,7 +200,7 @@ func verifyText(raw string) Report {
 	// no body_hash, or a payload that did not verify (untrusted).
 	body := BodyOmitted
 	if status == Verified && p.Has("body_hash") && n == 1 {
-		match, found := bodyMatches(raw, p)
+		match, found := bodyMatches(raw, p, beginEOL)
 		if !found {
 			return unreadable("body_hash present but YAML frontmatter delimiters not found", n, &p)
 		}
@@ -367,10 +370,11 @@ func missingFields(p Value) []string {
 }
 
 // bodyMatches reports whether the body between the frontmatter and the
-// single BEGIN marker matches body_hash. found is false when the
-// frontmatter delimiters cannot be located.
-func bodyMatches(raw string, p Value) (match, found bool) {
-	marker := "\n" + BeginMarker + "\n"
+// single BEGIN marker matches body_hash. beginEOL is the line ending the
+// marker line was read with. found is false when the frontmatter delimiters
+// cannot be located.
+func bodyMatches(raw string, p Value, beginEOL string) (match, found bool) {
+	marker := "\n" + BeginMarker + beginEOL
 	pre := ""
 	if pos := strings.LastIndex(raw, marker); pos >= 0 {
 		pre = raw[:pos]
@@ -384,11 +388,26 @@ func bodyMatches(raw string, p Value) (match, found bool) {
 	return isStr && s == BodyHash(pre[start:]), true
 }
 
+// beginMarkerEOL follows lens.py _begin_marker_eol: the line ending BEGIN
+// marker lines are read with. It is a bare LF if any line of the file is the
+// marker text followed by LF with no CR before it, otherwise CRLF (ERRATA
+// E15). Lines are found by LF, so a file that uses CR alone as its line
+// ending has no marker line in either form.
+func beginMarkerEOL(raw string) string {
+	lfLine := BeginMarker + "\n"
+	if strings.HasPrefix(raw, lfLine) || strings.Contains(raw, "\n"+lfLine) {
+		return "\n"
+	}
+	return "\r\n"
+}
+
 // findBlocks returns every payload block, as lens.py's
-// re.findall(r'(?:^|\n)-----BEGIN KNOBE B64-----\n(.*?)\n-----END KNOBE B64-----', raw, re.DOTALL).
-// Markers are line-anchored (ERRATA E2).
-func findBlocks(raw string) []string {
-	begin := BeginMarker + "\n"
+// re.findall(r'(?:^|\n)-----BEGIN KNOBE B64-----' + beginEOL +
+// r'(.*?)\n-----END KNOBE B64-----', raw, re.DOTALL).
+// Markers are line-anchored (ERRATA E2). Each search starts where the last
+// one stopped, so the whole input is scanned a bounded number of times.
+func findBlocks(raw, beginEOL string) []string {
+	begin := BeginMarker + beginEOL
 	beginAfterNL := "\n" + begin
 	end := "\n" + EndMarker
 	var out []string
@@ -417,25 +436,37 @@ func findBlocks(raw string) []string {
 
 // frontmatter holds what the conformance check needs from the YAML frontmatter.
 type frontmatter struct {
-	ok      bool
+	ok bool
+	// spec is the declared spec_version; hasSpec is false when no line
+	// declares one with a non-empty value (ERRATA E13).
 	spec    string
 	hasSpec bool
 	reason  string
 }
 
-// parseFrontmatter follows lens.py parse_frontmatter: the first line is
-// exactly '---' (trailing CRs ignored) and a later line is exactly '---'.
-// It captures the first spec_version value seen before the closing line.
+const (
+	bom       = "\uFEFF"
+	delimiter = "---"
+	// yamlBlank is the only whitespace the spec_version line allows (ERRATA E13).
+	yamlBlank = " \t"
+)
+
+// parseFrontmatter follows lens.py parse_frontmatter: after one optional
+// leading U+FEFF the first line is exactly '---' (trailing CRs ignored) and
+// a later line is exactly '---'. The declared spec_version is the value of
+// the first spec_version line before the closing line that has a non-empty
+// value. The lines are walked in place, one pass over the text.
 func parseFrontmatter(raw string) frontmatter {
-	raw = strings.TrimPrefix(raw, "\uFEFF")
-	lines := strings.Split(raw, "\n")
-	if strings.TrimRight(lines[0], "\r") != "---" {
+	first, rest, more := strings.Cut(strings.TrimPrefix(raw, bom), "\n")
+	if strings.TrimRight(first, "\r") != delimiter {
 		return frontmatter{reason: "missing opening '---' frontmatter delimiter"}
 	}
 	var fm frontmatter
-	for _, line := range lines[1:] {
+	for more {
+		var line string
+		line, rest, more = strings.Cut(rest, "\n")
 		line = strings.TrimRight(line, "\r")
-		if line == "---" {
+		if line == delimiter {
 			fm.ok = true
 			return fm
 		}
@@ -447,38 +478,62 @@ func parseFrontmatter(raw string) frontmatter {
 	return fm
 }
 
-// specVersionLine is re.match(r'\s*spec_version\s*:\s*(.+?)\s*$', line)
-// followed by .strip() and stripping the quote characters " and ', with
-// Python's Unicode \s.
-func specVersionLine(line string) (string, bool) {
-	rest, ok := strings.CutPrefix(strings.TrimLeftFunc(line, isPySpace), "spec_version")
+// specVersionKeys are the spellings of the key that count: bare, or in
+// double or single quotes (ERRATA E13).
+var specVersionKeys = []string{`spec_version`, `"spec_version"`, `'spec_version'`}
+
+// specVersionLine reads one frontmatter line as lens.py does:
+// re.match(r'[ \t]*(?:spec_version|"spec_version"|\'spec_version\')[ \t]*:', line),
+// then the rest of the line with spaces and tabs trimmed and every quote
+// character at either end removed. ok is false when the line does not carry
+// the key, or when that value is empty or only spaces and tabs: such a line
+// is not the declaration.
+func specVersionLine(line string) (value string, ok bool) {
+	rest, ok := cutSpecVersionKey(strings.TrimLeft(line, yamlBlank))
 	if !ok {
 		return "", false
 	}
-	rest, ok = strings.CutPrefix(strings.TrimLeftFunc(rest, isPySpace), ":")
-	if !ok || rest == "" {
-		return "", false // (.+?) needs at least one character
+	rest, ok = strings.CutPrefix(strings.TrimLeft(rest, yamlBlank), ":")
+	if !ok {
+		return "", false
 	}
-	// An all-whitespace value still matches (the group takes one whitespace
-	// character), and strips to "".
-	return strings.Trim(pyStrip(rest), `"'`), true
+	value = strings.Trim(strings.Trim(rest, yamlBlank), `"'`)
+	if strings.Trim(value, yamlBlank) == "" {
+		return "", false
+	}
+	return value, true
+}
+
+func cutSpecVersionKey(s string) (rest string, ok bool) {
+	for _, key := range specVersionKeys {
+		if rest, ok = strings.CutPrefix(s, key); ok {
+			return rest, true
+		}
+	}
+	return "", false
 }
 
 // findBodyStart follows lens.py _find_body_start: the offset just after the
-// closing '---' line. ok is false when pre does not open with a '---' line
-// (a BOM is not skipped here).
+// closing '---' line. ok is false when pre does not open with a '---' line.
+// One leading U+FEFF is skipped and trailing CRs on the opening line are
+// ignored, the same test parseFrontmatter applies (ERRATA E14).
 func findBodyStart(pre string) (int, bool) {
-	if !strings.HasPrefix(pre, "---\n") && !strings.HasPrefix(pre, "---\r\n") {
+	off := 0
+	if strings.HasPrefix(pre, bom) {
+		off = len(bom)
+	}
+	nl0 := strings.IndexByte(pre[off:], '\n')
+	if nl0 < 0 || strings.TrimRight(pre[off:off+nl0], "\r") != delimiter {
 		return 0, false
 	}
-	idx := strings.IndexByte(pre, '\n') + 1
+	idx := off + nl0 + 1
 	for {
 		nl := strings.IndexByte(pre[idx:], '\n')
 		line := pre[idx:]
 		if nl >= 0 {
 			line = pre[idx : idx+nl]
 		}
-		if strings.TrimRight(line, "\r") == "---" {
+		if strings.TrimRight(line, "\r") == delimiter {
 			if nl < 0 {
 				return len(pre), true
 			}

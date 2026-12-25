@@ -359,7 +359,85 @@ func hostileCases(t *testing.T) []hostileCase {
 		hostileCase{"file-not-utf8-two-bytes", append([]byte(fm+"x"), 0xe2, 0x82, '(')},
 		hostileCase{"file-empty", []byte{}},
 	)
+	cases = append(cases, rulingCases(t)...)
 	return append(cases, displayCases(t)...)
+}
+
+// rulingCases exercise ERRATA E13 (which frontmatter line declares
+// spec_version), E14 (a leading BOM and trailing CRs on the delimiter lines
+// when the body is located) and E15 (BEGIN marker lines ending in CRLF).
+func rulingCases(t *testing.T) []hostileCase {
+	body := "\nHello body.\n"
+	bh := `"body_hash":"__B__"`
+	front := func(lines ...string) string { return "---\ntitle: \"T\"\n" + strings.Join(lines, "\n") + "\n---\n" }
+	crlf := func(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+	withBody := string(knobeFile(t, fm, body, obj(bh)))
+	plain := string(knobeFile(t, fm, "", obj("")))
+	plainBlock := block(sealed(t, obj(""), ""))
+	var cases []hostileCase
+	add := func(name, text string) { cases = append(cases, hostileCase{name, []byte(text)}) }
+
+	// E13: the declaration line
+	for _, c := range []struct {
+		name  string
+		lines []string
+	}{
+		{"fm-key-double-quoted", []string{`"spec_version": "1.0"`}},
+		{"fm-key-single-quoted", []string{`'spec_version': '1.0'`}},
+		{"fm-key-quoted-mismatch", []string{`"spec_version": "2.0"`}},
+		{"fm-key-mismatched-quotes", []string{`"spec_version': "1.0"`}},
+		{"fm-key-tabs-and-spaces", []string{" \tspec_version\t :\t1.0 \t"}},
+		{"fm-key-after-nbsp", []string{"\u00A0spec_version: 1.0"}},
+		{"fm-key-nbsp-before-colon", []string{"spec_version\u00A0: 1.0"}},
+		{"fm-key-after-vertical-tab", []string{"\vspec_version: 1.0"}},
+		{"fm-value-nbsp-kept", []string{"spec_version:\u00A01.0"}},
+		{"fm-value-blank", []string{"spec_version: \t "}},
+		{"fm-value-missing", []string{"spec_version:"}},
+		{"fm-value-empty-quotes", []string{`spec_version: ""`}},
+		{"fm-value-blank-in-quotes", []string{`spec_version: " "`}},
+		{"fm-value-padded-in-quotes", []string{`spec_version: " 1.0 "`}},
+		{"fm-value-form-feed", []string{"spec_version: \f"}},
+		{"fm-first-non-empty-value-wins", []string{"spec_version:", `spec_version: ''`, "spec_version: 2.0", "spec_version: 1.0"}},
+		{"fm-blank-then-declared", []string{"spec_version:  ", `"spec_version": 1.0`}},
+		{"fm-no-spec-version-line", []string{"license: x"}},
+		{"fm-spec-version-in-longer-key", []string{"spec_versions: 1.0"}},
+		{"fm-spec-version-crlf-line", []string{"spec_version: 1.0\r"}},
+		{"fm-spec-version-blank-crlf", []string{"spec_version: \r"}},
+		{"fm-spec-version-cr-inside-line", []string{"spec_version: \r1.0"}},
+	} {
+		add(c.name, front(c.lines...)+plainBlock)
+	}
+	add("fm-spec-version-after-closing-line", "---\ntitle: \"T\"\n---\nspec_version: 1.0\n"+plainBlock)
+	add("fm-undeclared-and-fields-missing", front("license: x")+block(sealed(t, objWithout("title", ""), "")))
+
+	// E14: locating the body
+	add("bom-body-hash", "\uFEFF"+withBody)
+	add("bom-twice-body-hash", "\uFEFF\uFEFF"+withBody)
+	add("bom-no-body-hash", "\uFEFF"+plain)
+	add("delimiter-open-trailing-cr", strings.Replace(withBody, "---\n", "---\r\n", 1))
+	add("delimiter-open-trailing-crs", strings.Replace(withBody, "---\n", "---\r\r\r\n", 1))
+	add("delimiter-both-trailing-crs", strings.ReplaceAll(withBody, "---\n", "---\r\r\n"))
+	add("delimiter-open-trailing-space", strings.Replace(withBody, "---\n", "--- \n", 1))
+	add("bom-and-delimiter-crs", "\uFEFF"+strings.ReplaceAll(withBody, "---\n", "---\r\n"))
+	add("bom-before-begin-at-byte-zero", "\uFEFF"+strings.TrimPrefix(plainBlock, "\n"))
+
+	// E15: BEGIN marker lines ending in CRLF
+	crlfBegin := strings.Replace(plainBlock, BeginMarker+"\n", BeginMarker+"\r\n", 1)
+	add("crlf-whole-file", crlf(withBody))
+	add("crlf-whole-file-no-body-hash", crlf(plain))
+	add("crlf-whole-file-body-modified", strings.Replace(crlf(withBody), "Hello", "Jello", 1))
+	add("crlf-two-blocks", crlf(fm+plainBlock+plainBlock))
+	add("crlf-begin-at-byte-zero", crlf(strings.TrimPrefix(plainBlock, "\n")))
+	add("crlf-begin-line-only", fm+crlfBegin)
+	add("crlf-begin-double-cr", fm+strings.Replace(plainBlock, BeginMarker+"\n", BeginMarker+"\r\r\n", 1))
+	add("crlf-block-then-lf-block", fm+crlfBegin+plainBlock)
+	add("lf-block-then-crlf-block", fm+plainBlock+crlfBegin)
+	add("crlf-block-inside-lf-body", string(knobeFile(t, fm, "\nbefore\r\n"+BeginMarker+"\r\nAAAA\r\n"+EndMarker+"\r\nafter\n", obj(bh))))
+	add("lf-block-inside-crlf-file", crlf(fm)+plainBlock+crlf(plainBlock))
+	add("crlf-file-no-end-marker", crlf(fm+"\n"+BeginMarker+"\nAAAA\n"))
+	add("cr-only-file", strings.ReplaceAll(withBody, "\n", "\r"))
+	add("cr-only-file-no-body-hash", strings.ReplaceAll(plain, "\n", "\r"))
+	return cases
 }
 
 // displayCases exercise how reasons and the human report show hostile text

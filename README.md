@@ -4,6 +4,8 @@ A KNOBE verifier for Go: it verifies **KNOBE Protocol v1** `.knobe.md` files and
 
 The current release is v0.1.3, with API documentation on [pkg.go.dev](https://pkg.go.dev/github.com/KnobeDev/knobe-go). It follows `lens.py` as of knobe-protocol commit `fd75d2d`, which includes ERRATA E12, upstream's hostile-input hardening and the display patch series merged as upstream PR #19 (see [Changes in v0.1.2](#changes-in-v012)).
 
+The code after v0.1.3 is not released yet. It follows `lens.py` as it stands in [KnobeOne/knobe-protocol PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52) at commit `249b1a9`, which adds rulings E13, E14 and E15 and is not merged yet (see [Unreleased](#unreleased)). The rest of this README describes that code.
+
 > A match proves integrity, not truth. A `valid` proves conformance, not truth. Inspect before trusting.
 
 ## What it does and does not do
@@ -53,7 +55,7 @@ The full API is on [pkg.go.dev](https://pkg.go.dev/github.com/KnobeDev/knobe-go)
 
 ## Test vector results
 
-These are the results against the 33 published vectors at knobe-protocol commit `fd75d2d`. Every one matches the expected result in that directory's README. The first nine are the conformance bar. ERRATA E12 changed no vector's result.
+These are the results against the 41 vectors in knobe-protocol PR #52 at commit `249b1a9`: the 33 published on upstream `main`, whose results are unchanged, and the 8 that pull request adds for rulings E13, E14 and E15. Every one matches the expected result in that directory's README. The first nine are the conformance bar.
 
 | file | status | body_verified | conformance | exit |
 |---|---|---|---|---|
@@ -90,6 +92,14 @@ These are the results against the 33 published vectors at knobe-protocol commit 
 | `interpretation/boolean-null-values.knobe.md` | verified | omitted | valid | 0 |
 | `interpretation/nel-block-whitespace.knobe.md` | unreadable | omitted (null) | invalid | 2 |
 | `interpretation/spec-version-frontmatter-mismatch.knobe.md` | verified | omitted | warnings | 0 |
+| `interpretation/frontmatter-no-spec-version.knobe.md` | verified | omitted | invalid | 1 |
+| `interpretation/body-after-preamble.knobe.md` | unreadable | omitted (null) | invalid | 2 |
+| `interpretation/body-horizontal-rules.knobe.md` | verified | yes | valid | 0 |
+| `interpretation/leading-bom-body-hash.knobe.md` | verified | yes | valid | 0 |
+| `interpretation/opening-delimiter-trailing-cr.knobe.md` | verified | yes | valid | 0 |
+| `interpretation/crlf-whole-file.knobe.md` | verified | yes | valid | 0 |
+| `interpretation/cr-only-line-endings.knobe.md` | unreadable | omitted (null) | invalid | 2 |
+| `interpretation/crlf-block-in-lf-body.knobe.md` | verified | yes | valid | 0 |
 
 For an unreadable file, `--json` prints `body_verified` as `null`, as `lens.py` does. ERRATA E11 accepts either `null` or `omitted`.
 
@@ -105,8 +115,8 @@ title:             ALERT\x1b[31mINJECTED\x1b[0m\x0astatus:            verified (
 
 | Test | What it checks |
 |---|---|
-| `vectors_test.go` | All 33 published vectors (core, adversarial, interpretation) against the expected results in their READMEs, plus exit codes and the ERRATA E5/E9 issue text |
-| `parity_test.go` | Runs `lens.py` side by side with this verifier over every published `.knobe.md` (91 files) and 214 crafted hostile files. It first compares state, conformance, body_verified, computed and stored hash, block count and exit code, the fields upstream's `knobe-core.selftest.mjs` compares. It then requires the complete `--json` document, every conformance issue and unreadable reason included, and the human report with its exit code, to be byte-identical on all 305 files. The hostile files are sealed by an independent Python oracle (`testdata/pyhash.py`), never by the code under test. |
+| `vectors_test.go` | All 41 vectors (core, adversarial, interpretation) against the expected results in their READMEs, plus exit codes and the ERRATA E5/E9 issue text |
+| `parity_test.go` | Runs `lens.py` side by side with this verifier over every published `.knobe.md` (108 files) and 261 crafted hostile files, 47 of them for rulings E13, E14 and E15. It first compares state, conformance, body_verified, computed and stored hash, block count and exit code, the fields upstream's `knobe-core.selftest.mjs` compares. It then requires the complete `--json` document, every conformance issue and unreadable reason included, and the human report with its exit code, to be byte-identical on all 369 files. The hostile files are sealed by an independent Python oracle (`testdata/pyhash.py`), never by the code under test. |
 | `display_test.go` | The display rules: `SafeString`'s exact escape set and truncation, duplicate keys holding surrogates, Python `repr()` (checked against `str.isprintable()` on every code point), the UTF-8 error text, file names and `OSError` text, and the human report fields |
 | `unit_test.go` | The JSON parser, Python-compatible float repr and string helpers, Base64 rules, canonical form, body normalization, block and frontmatter parsing, and the lone-surrogate and nesting walk |
 | `cmd/knobe-verify/paths_unix_test.go` | File names holding `0xFF`, ESC, U+202E or a quote, for a missing file, a valid file, a directory, an unreadable file and a path through a file: `knobe-verify` must print what `lens.py` prints, `--json` and human, exit code included, and the reasons must read as specified |
@@ -140,6 +150,14 @@ knobe-go never crashes on any input. As a last line of defense, as in `lens.py`,
 `knobe-verify` reads at most 64 MiB (`knobe.MaxFileSize`) and reports a larger file as `unreadable`. An ordinary file takes about 25 bytes of memory per input byte to verify. A crafted file of many deeply nested arrays takes far more: about 9 GB at the 64 MiB limit, in v0.1.0 as in v0.1.1. `lens.py` takes about 5 GB on the same file and has no size limit. Library callers of `VerifyBytes` should bound their input to what their host can spare.
 
 Against a `lens.py` from before the display patch series (upstream PR #19), knobe-go's output differs where hostile text is shown: a duplicate key, `spec_version`, title or `privacy_level` holding a bidi control or U+2028/U+2029, a `stored_hash` or conformance issue holding a control character, a long `stored_hash`, and the name of a missing file or a directory. Where that `lens.py` crashes printing a report (a duplicate key holding an unpaired surrogate, or a file name that is not UTF-8), knobe-go prints the report. Otherwise verdicts and exit codes are the same.
+
+## Unreleased
+
+- **Rulings E13, E14 and E15.** knobe-go does what `lens.py` does in [KnobeOne/knobe-protocol PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52) (`249b1a9`), which is not merged yet.
+  - **E13.** The frontmatter must declare `spec_version`, or the file is `invalid`, with no mismatch warning on top. The key may be written in single or double quotes, only spaces and tabs count as whitespace on that line, and the first line whose value is not empty is the declaration.
+  - **E14.** One leading byte-order mark is skipped and trailing CRs on the `---` lines are ignored when the body is located, so such a file with an unchanged body reports `body_verified: yes`.
+  - **E15.** A file saved with CRLF line endings throughout verifies, where it was `unreadable`. A BEGIN marker line ending in CRLF is read only when no BEGIN marker line ends in a bare LF.
+- **Tests.** 47 new hostile cases for the three rulings (261 total). All 41 vectors at `249b1a9` pass, and the `lens.py` comparison matches on all 369 files. Against upstream `main` before that pull request merges, the comparison tests report the difference.
 
 ## Changes in v0.1.3
 
